@@ -1,0 +1,9 @@
+# dsh-skill-router bundle patch
+- insert:
+    - id: dsh-skill-router
+      name: 'dsh-skill-router'
+      config:
+        enabled: true
+        provider: deepseek-account
+        model: deepseek-flash
+        maxSkills: 3

@@ -1,0 +1,24 @@
+{
+  "name": "dsh-skill-router",
+  "version": "0.1.0",
+  "private": true,
+  "description": "场景化 skill 路由（每轮由 deepseek-flash 选出最多 3 个技能注入，遮蔽 core 全量技能目录）",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./package.json": "./package.json"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "deepseek-harness",
+    "skill",
+    "router"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
