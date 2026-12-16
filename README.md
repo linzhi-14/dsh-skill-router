@@ -68,6 +68,8 @@ config:
 - `package.json`：包信息（bundle 声明）
 - `scripts/generate-routes.mjs`：可选的离线关键词表生成脚本
 
+源码中的主要函数均带中文 JSDoc 功能注释。
+
 ## 版本
 
 0.2.0
