@@ -37,6 +37,7 @@ const DEFAULT_CONFIG = {
 
 const GREETING_RE = /^(你好|您好|嗨|哈喽|哈喽呀|在吗|在不在|嗯+|哦+|好的|好|谢谢|多谢|ok|okay|thanks|thank you|hi|hello|hey|早|早上好|晚上好|晚安)[啊呀呢吧哦喔~～!！。.,，?？\s]*$/i;
 
+/** 判断消息是否为纯问候/短寒暄（用于跳过路由模型调用）。 */
 export function isGreeting(text) {
   const t = String(text || '').trim();
   if (!t) return true;
@@ -44,11 +45,13 @@ export function isGreeting(text) {
   return GREETING_RE.test(t);
 }
 
+/** 压缩空白并截断到指定长度，用于技能描述的单行展示。 */
 function oneLine(s, max) {
   const t = String(s || '').replace(/\s+/g, ' ').trim();
   return t.length > max ? t.slice(0, max) + '…' : t;
 }
 
+/** 读取 skill-routes.json，返回 Map<技能名, {description, keywords}>；不存在或损坏时返回空 Map。 */
 export function loadRoutes(routesPath) {
   try {
     const raw = JSON.parse(fs.readFileSync(routesPath, 'utf8'));
@@ -69,6 +72,7 @@ export function loadRoutes(routesPath) {
   }
 }
 
+/** 把 skill 正文与其资源提示渲染成 <skill_content> 文本，供 skill 工具返回给模型。 */
 function renderSkillContent(skill) {
   const base = skill.resourceBase;
   let resourceHint = [];
@@ -88,12 +92,14 @@ function renderSkillContent(skill) {
   ].join('\n');
 }
 
+/** 提取用户消息文本；兼容 source.kind 为 user 或缺失的旧消息。 */
 function extractTextFromUserMessages(messages) {
   const userMsgs = (messages || []).filter(m =>
     m && m.role === 'user' && (m.source?.kind === 'user' || m.source?.kind === undefined));
   return userMsgs.map(m => (m.content || []).map(b => (b && b.type === 'text' && typeof b.text === 'string') ? b.text : '').join('')).join('\n').trim();
 }
 
+/** 调用流式 LLM 收集文本；超时中止，finish 为 error/aborted 时抛错。 */
 async function streamText(llm, opts, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('router timeout')), timeoutMs);
@@ -118,6 +124,10 @@ async function streamText(llm, opts, timeoutMs) {
   }
 }
 
+/**
+ * 解析路由模型输出的技能名数组，只保留合法技能名并去重、限制数量；
+ * 解析失败返回 null（由调用方降级到关键词匹配）。
+ */
 export function parseSkillNames(text, validNames, maxSkills) {
   if (!text) return [];
   let raw = null;
@@ -144,6 +154,7 @@ export function parseSkillNames(text, validNames, maxSkills) {
   return out;
 }
 
+/** 关键词兜底路由：按 routes 关键词命中打分（技能名命中额外加分），返回得分最高的技能名。 */
 export function keywordFallback(text, summaries, routes, maxSkills) {
   const lower = String(text || '').toLowerCase();
   if (!lower) return [];
@@ -163,6 +174,10 @@ export function keywordFallback(text, summaries, routes, maxSkills) {
   return scored.slice(0, maxSkills).map(x => x.name);
 }
 
+/**
+ * 插件入口：初始化 routes 与关键词同步器，注册 skill_search 工具、
+ * 监听 agent/created 遮蔽 skill 工具，并挂载 agent/pre-step 路由注入。
+ */
 export function apply(ctx, config = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...config };
   if (!cfg.enabled) return;
@@ -173,6 +188,7 @@ export function apply(ctx, config = {}) {
   const lastRouted = new Map(); // agentId -> { text, ts }
 
   // ── scoped skill tool: shadow core skill tool per agent ────────────────
+/** 为指定 agent 生成 scoped 的 skill 工具，代替 core 工具按名称加载技能正文。 */
   function makeSkillTool(agent) {
     return {
       name: 'skill',
@@ -188,6 +204,7 @@ export function apply(ctx, config = {}) {
         schema: { type: 'string' },
         render: (_args, value) => [{ type: 'text', text: value }],
       },
+      /** 工具实现：校验技能名并按名称加载技能正文（仍检查 modelInvocable）。 */
       async execute(args, exec) {
         const skillName = String(args && args.name || '');
         if (!/^[a-z0-9][a-z0-9_-]*$/i.test(skillName)) throw new Error('invalid skill name "' + skillName + '"');
@@ -218,6 +235,7 @@ export function apply(ctx, config = {}) {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: value }],
     },
+    /** 工具实现：按关键词搜索实时技能快照（含 routes 关键词），返回匹配技能名与描述。 */
     async execute(args, exec) {
       const q = String(args && args.query || '').toLowerCase().trim();
       const limit = Math.max(1, Math.min(20, Number(args && args.limit) || 8));
@@ -245,6 +263,7 @@ export function apply(ctx, config = {}) {
   }), 'skill-router: skill_search tool');
 
   // ── per-agent scoped skill tool ────────────────────────────────────────
+  /** agent 创建时在 agent 作用域注册同名 skill 工具，从而隐藏 core 的全量技能目录。 */
   ctx.on('agent/created', ({ agent }) => {
     try {
       if (!agent || !agent.ctx || !agent.ctx.tools || typeof agent.ctx.tools.register !== 'function') {
@@ -259,6 +278,10 @@ export function apply(ctx, config = {}) {
   });
 
   // ── per-turn routing injection ─────────────────────────────────────────
+  /**
+   * 每轮 agent/pre-step：跳过问候/重复消息 → 拉取实时技能快照 → 同步关键词 routes →
+   * 调用路由模型选择技能 → 注入相关技能名提示消息。
+   */
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next();
     if (!decision || decision.kind !== 'enter') return decision;

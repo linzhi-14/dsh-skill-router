@@ -10,6 +10,7 @@ if (!SESSION) {
   process.exit(2);
 }
 
+/** 按 zstd 帧魔数切分会话日志并逐帧解压，返回所有文本行。 */
 function readFrames(buf) {
   const magic = Buffer.from([0x28, 0xB5, 0x2F, 0xFD]);
   const offs = [];
@@ -23,6 +24,7 @@ function readFrames(buf) {
   return lines.join('\n').split('\n');
 }
 
+/** 从会话日志中查找 source.kind === 'skill-catalog' 的消息，返回技能条目数组。 */
 function findEntries(lines) {
   for (const line of lines) {
     if (!line.trim()) continue;
@@ -40,6 +42,7 @@ function findEntries(lines) {
 const STOP = new Set(['the','a','an','and','or','for','with','use','when','you','this','that','these','those','is','are','to','of','in','on','by','from','as','at','it','be','will','should','can','if','not','do','does','what','how','your','their','they','them','into','about','has','have','one','more','each','also','any','all','than','then','there','here','so','but','no','yes','my','we','our','its','was','were','been','being','which','who','whom','not','only','just','very','via','per','using','used']);
 const CJK_STOP = new Set(['使用','用于','这个','可以','以及','或者','进行','通过','你的','我们','如果','需要','提供','一个','多个','所有','相关','内容','文件','支持','包括','比如','例如','之后','之前']);
 
+/** 从描述中提取英文关键词并过滤停用词。 */
 function extractEnglish(desc) {
   const out = [];
   for (const m of desc.matchAll(/[A-Za-z][A-Za-z0-9+#._-]{2,}/g)) {
@@ -49,6 +52,7 @@ function extractEnglish(desc) {
   return out;
 }
 
+/** 从中文描述中提取短语及二元片段作为关键词。 */
 function extractChinese(desc) {
   const out = [];
   const phrases = desc.match(/[\u4e00-\u9fff]{2,}/g) || [];
@@ -62,6 +66,7 @@ function extractChinese(desc) {
   return out;
 }
 
+/** 综合技能名与描述生成去重后的关键词数组。 */
 function genKeywords(entry) {
   const set = new Set();
   const name = String(entry.name || '').toLowerCase();
