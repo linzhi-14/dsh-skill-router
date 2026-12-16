@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { ensureSkillRoutes, createSkillKeywordSyncer } from './lib/auto-routes.mjs';
 
 export const name = 'dsh-skill-router';
 export const inject = ['tools', 'skills', 'workingDirectory', 'llm'];
@@ -28,6 +29,8 @@ const DEFAULT_CONFIG = {
   model: 'deepseek-flash',
   maxSkills: 3,
   routerTimeoutMs: 15000,
+  autoGenerateKeywords: true,
+  keywordTimeoutMs: 15000,
   routesPath: path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'skill-routes.json'),
   maxCatalogDesc: 140,
 };
@@ -164,6 +167,8 @@ export function apply(ctx, config = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...config };
   if (!cfg.enabled) return;
   ctx.logger?.info?.('dsh-skill-router: loaded (provider=' + cfg.provider + ', model=' + cfg.model + ', maxSkills=' + cfg.maxSkills + ')');
+  try { ensureSkillRoutes(cfg.routesPath); } catch (err) { ctx.logger?.warn?.('dsh-skill-router: ensure routes failed: ' + (err && err.message || err)); }
+  const keywordSyncer = createSkillKeywordSyncer(ctx, cfg, cfg.routesPath);
 
   const lastRouted = new Map(); // agentId -> { text, ts }
 
@@ -220,6 +225,7 @@ export function apply(ctx, config = {}) {
       const agent = exec.agent;
       const cwd = agent ? await ctx.workingDirectory.ensure(agent, exec.signal) : undefined;
       const snapshot = await ctx.skills.snapshot({ cwd, signal: exec.signal, scope: agent });
+      try { keywordSyncer.sync(snapshot.skills); } catch {}
       const routes = loadRoutes(cfg.routesPath);
       const terms = q.split(/[\s,，]+/).filter(Boolean);
       const scored = [];
@@ -269,6 +275,7 @@ export function apply(ctx, config = {}) {
       const snapshot = await ctx.skills.snapshot({ cwd, signal, scope: agent });
       const summaries = snapshot.skills.filter(s => !(s.invocation && s.invocation.modelInvocable === false));
       if (summaries.length === 0) return decision;
+      try { keywordSyncer.sync(summaries); } catch (err) { ctx.logger?.warn?.('dsh-skill-router: keyword sync failed: ' + (err && err.message || err)); }
       const routes = loadRoutes(cfg.routesPath);
       let chosen = [];
       const validNames = new Set(summaries.map(s => s.name));

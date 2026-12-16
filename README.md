@@ -11,7 +11,8 @@ DSH 默认会把所有已安装 skill 的完整目录（名称 + 描述）注入
 - 在 agent 作用域里注册同名 `skill` 工具，遮蔽 core 的 `skill` 工具 → core 不再注入全量 `available_skills` 目录；
 - 每轮用户消息进来时，用配置的模型（默认 `deepseek-account/deepseek-flash`）从压缩版技能目录里最多挑 3 个最相关的技能，只注入一条短提示（技能名）；
 - 纯问候/闲聊直接跳过，不调用模型；
-- 路由模型失败时退回关键词匹配（可选 `~/.dsh/skill-routes.json`，每个技能至少 10 个关键词）；
+- 路由模型失败时退回关键词匹配（`~/.dsh/skill-routes.json`）；
+- 首次启动会自动创建 `skill-routes.json`；检测到新 skill（或描述变化）时先用名称/描述生成兜底关键词，再后台调用配置的模型生成 10+ 个中英文关键词并原子写回；手写 routes 条目（无 `source: auto/heuristic` 标记）不会被覆盖；
 - 提供 `skill_search` 工具，模型可以按需主动搜索技能；技能正文仍由 `skill` 工具按需加载。
 
 ## 安装
@@ -41,13 +42,16 @@ config:
   model: deepseek-flash        # 路由用的模型
   maxSkills: 3                 # 每次最多注入几个技能
   routerTimeoutMs: 15000
+  autoGenerateKeywords: true   # 新 skill 自动调用模型生成关键词
+  keywordTimeoutMs: 15000
   routesPath: '~/.dsh/skill-routes.json'
   maxCatalogDesc: 140
 ```
 
 说明：
-- `routesPath` 是关键词表，用于模型路由失败时的关键词兜底和 `skill_search` 打分，不配置也能跑（只是兜底弱一些）。
-- 关键词表可用 `scripts/generate-routes.mjs` 生成：它读取一次 DSH 会话日志里的 `skill-catalog` 快照，为每个技能生成至少 10 个关键词。用法：`node scripts/generate-routes.mjs <session.v4.jsonl.zstd> <out.json>`。
+- `routesPath` 是关键词表，用于模型路由失败时的关键词兜底和 `skill_search` 打分；不存在时自动创建空骨架，新技能自动补充。
+- `autoGenerateKeywords`：是否后台调用配置的模型为新 skill 生成关键词（默认 `true`）；`keywordTimeoutMs` 为调用超时。
+- `scripts/generate-routes.mjs` 是离线辅助脚本：读取一次 DSH 会话日志里的 `skill-catalog` 快照，为每个技能生成关键词。用法：`node scripts/generate-routes.mjs <session.v4.jsonl.zstd> [out.json]`（默认输出路径为 `~/.dsh/skill-routes.json`）。
 
 ## 注意事项 / 免责声明
 
@@ -58,11 +62,12 @@ config:
 
 ## 文件
 
-- `index.mjs`：插件本体
+- `index.mjs`：插件本体（路由、scoped skill 工具、skill_search）
+- `lib/auto-routes.mjs`：routes 自动初始化 + 后台模型生成关键词
 - `cordis.patch.yml`：bundle 挂载补丁
 - `package.json`：包信息（bundle 声明）
-- `scripts/generate-routes.mjs`：关键词表生成脚本
+- `scripts/generate-routes.mjs`：可选的离线关键词表生成脚本
 
 ## 版本
 
-0.1.0
+0.2.0

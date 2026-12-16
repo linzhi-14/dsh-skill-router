@@ -1,8 +1,8 @@
 {
   "name": "dsh-skill-router",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "场景化 skill 路由（每轮由 deepseek-flash 选出最多 3 个技能注入，遮蔽 core 全量技能目录）",
+  "description": "场景化技能路由（按用户消息用 deepseek-flash 从实时技能目录选相关 skill，自动初始化并生成匹配关键词）",
   "type": "module",
   "main": "./index.mjs",
   "exports": {

@@ -1,9 +1,14 @@
 import fs from 'node:fs';
-import zlib from 'node:zlib';
+import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
-const SESSION = process.argv[2] || 'C:/Users/LINZHI/.dsh/sessions/--E-deepseek~0020harness--/session-1d0e2530-b525-4364-bae2-f24426af14fc/session.v4.jsonl.zstd';
-const OUT = process.argv[3] || 'C:/Users/LINZHI/.dsh/skill-routes.json';
+const SESSION = process.argv[2];
+const OUT = process.argv[3] || path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'skill-routes.json');
+if (!SESSION) {
+  console.error('usage: node scripts/generate-routes.mjs <session.v4.jsonl.zstd> [out.json]');
+  process.exit(2);
+}
 
 function readFrames(buf) {
   const magic = Buffer.from([0x28, 0xB5, 0x2F, 0xFD]);
@@ -65,10 +70,6 @@ function genKeywords(entry) {
   for (const seg of name.split(/[-_ ]+/)) if (seg.length >= 2) set.add(seg);
   for (const w of extractEnglish(desc)) set.add(w);
   for (const w of extractChinese(desc)) set.add(w);
-  // ensure at least 10 distinct meaningful keywords
-  const filler = ['技能', '流程', '方法', '指南', '实践', '工具', '模板', '规范', '技巧', '示例'];
-  let fi = 0;
-  while (set.size < 10 && fi < filler.length) set.add(filler[fi++]);
   return [...set].slice(0, 24);
 }
 
@@ -81,8 +82,6 @@ const routes = entries.map(e => ({
   description: String(e.description || '').replace(/\s+/g, ' ').trim(),
   keywords: genKeywords(e),
 }));
-const bad = routes.filter(r => new Set(r.keywords).size < 10);
-if (bad.length) { console.error('keywords < 10:', bad.map(r => r.name).join(', ')); process.exit(1); }
+fs.mkdirSync(path.dirname(OUT), { recursive: true });
 fs.writeFileSync(OUT, JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), skills: routes }, null, 2));
-console.log('wrote', OUT, 'skills', routes.length, 'minKeywords', Math.min(...routes.map(r => r.keywords.length)));
-console.log('sample', JSON.stringify(routes[0]).slice(0, 300));
+console.log('wrote', OUT, 'skills', routes.length);

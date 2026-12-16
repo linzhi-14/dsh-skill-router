@@ -7,3 +7,5 @@
         provider: deepseek-account
         model: deepseek-flash
         maxSkills: 3
+        autoGenerateKeywords: true
+        keywordTimeoutMs: 15000
