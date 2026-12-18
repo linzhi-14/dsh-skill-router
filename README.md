@@ -9,9 +9,10 @@ DSH 默认会把所有已安装 skill 的完整目录（名称 + 描述）注入
 这个插件把全量目录藏起来，改成**按场景只注入相关技能**：
 
 - 在 agent 作用域里注册同名 `skill` 工具，遮蔽 core 的 `skill` 工具 → core 不再注入全量 `available_skills` 目录；
-- 每轮用户消息进来时，用配置的模型（默认 `deepseek-account/deepseek-flash`）从压缩版技能目录里最多挑 3 个最相关的技能，只注入一条短提示（技能名）；
-- 纯问候/闲聊直接跳过，不调用模型；
-- 路由模型失败时退回关键词匹配（`~/.dsh/skill-routes.json`）；
+- 每个会话只在第一条非问候用户消息时，用配置的模型（默认 `deepseek-account/deepseek-flash`）从压缩版技能目录（技能名 + 截断描述，不含关键词）里最多挑 3 个最相关的技能，只注入一条短提示（技能名）；同一会话后续消息不再调用路由模型；
+- 每条新的用户消息（非问候）做一次**本地预筛**（不调用模型）：用技能名、描述的中英文词重合，以及模型生成的关键词（忽略启发式兜底碎片词）与用户消息比对；英文常见停用词（your/that/tool 等）不计分，命中（分数 ≥4）才注入一条短提示（最多 3 个候选技能名），告诉模型若相关就先用 `skill` 加载；没命中就不注入任何提醒，简单问题不会被打扰；
+- 纯问候/闲聊直接跳过，不调用模型、不注入提醒；
+- 路由模型失败时退回关键词匹配（`~/.dsh/skill-routes.json`）；关键词仍由后台模型生成，用于兜底匹配和 `skill_search` 打分；兜底关键词不再拆成中文双字碎片；
 - 首次启动会自动创建 `skill-routes.json`；检测到新 skill（或描述变化）时先用名称/描述生成兜底关键词，再后台调用配置的模型生成 10+ 个中英文关键词并原子写回；手写 routes 条目（无 `source: auto/heuristic` 标记）不会被覆盖；
 - 提供 `skill_search` 工具，模型可以按需主动搜索技能；技能正文仍由 `skill` 工具按需加载。
 
@@ -45,7 +46,7 @@ config:
   autoGenerateKeywords: true   # 新 skill 自动调用模型生成关键词
   keywordTimeoutMs: 15000
   routesPath: '~/.dsh/skill-routes.json'
-  maxCatalogDesc: 140
+  maxCatalogDesc: 80
 ```
 
 说明：
@@ -72,4 +73,4 @@ config:
 
 ## 版本
 
-0.2.0
+0.3.0

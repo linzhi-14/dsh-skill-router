@@ -7,8 +7,8 @@
  *      toolVisible 判定：ctx.tools.get('skill', agent) === 原定义）。
  *  - 自己实现 skill 加载：ctx.skills.get(name, {cwd, signal, scope: agent})，
  *    绕过 core tool 的 modelInvocable 检查（技能本身保持 modelInvocable）。
- *  - 每轮用户消息由 deepseek-flash 从压缩目录中选最多 3 个技能，只注入一条短提示；
- *    闲聊/问候直接跳过不调用模型。
+ *  - 每个会话只在第一条非问候用户消息调用一次 deepseek-flash 路由，从压缩目录中选最多 3 个技能；
+ *    之后每条用户消息只注入一句主动搜索提醒，不调用路由模型；闲聊/问候直接跳过。
  *  - 兜底：LLM 失败时退回关键词匹配（skill-routes.json，每个技能 ≥10 关键词）；
  *    另提供 skill_search 工具做主动检索。
  *
@@ -32,7 +32,7 @@ const DEFAULT_CONFIG = {
   autoGenerateKeywords: true,
   keywordTimeoutMs: 15000,
   routesPath: path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'skill-routes.json'),
-  maxCatalogDesc: 140,
+  maxCatalogDesc: 80,
 };
 
 const GREETING_RE = /^(你好|您好|嗨|哈喽|哈喽呀|在吗|在不在|嗯+|哦+|好的|好|谢谢|多谢|ok|okay|thanks|thank you|hi|hello|hey|早|早上好|晚上好|晚安)[啊呀呢吧哦喔~～!！。.,，?？\s]*$/i;
@@ -63,6 +63,7 @@ export function loadRoutes(routesPath) {
         map.set(r.name, {
           description: String(r.description || ''),
           keywords: Array.isArray(r.keywords) ? r.keywords.map(String) : [],
+          source: String(r.source || ''),
         });
       }
     }
@@ -92,10 +93,10 @@ function renderSkillContent(skill) {
   ].join('\n');
 }
 
-/** 提取用户消息文本；兼容 source.kind 为 user 或缺失的旧消息。 */
+/** 提取用户消息文本；兼容 source.kind 为 user、agent-message 或缺失的旧消息。 */
 function extractTextFromUserMessages(messages) {
   const userMsgs = (messages || []).filter(m =>
-    m && m.role === 'user' && (m.source?.kind === 'user' || m.source?.kind === undefined));
+    m && m.role === 'user' && (m.source?.kind === 'user' || m.source?.kind === 'agent-message' || m.source?.kind === undefined));
   return userMsgs.map(m => (m.content || []).map(b => (b && b.type === 'text' && typeof b.text === 'string') ? b.text : '').join('')).join('\n').trim();
 }
 
@@ -174,6 +175,57 @@ export function keywordFallback(text, summaries, routes, maxSkills) {
   return scored.slice(0, maxSkills).map(x => x.name);
 }
 
+const MATCH_STOP_BG = new Set(['什么','怎么','这个','那个','一个','可以','我们','是否','以及','或者','进行','通过','需要','如果','因为','所以','但是','然后','已经','问题','回答','时候']);
+const MATCH_STOP_EN = new Set(['your','that','this','with','from','when','when','have','been','will','would','should','could','about','which','there','their','them','they','what','does','into','more','most','some','such','than','then','also','only','very','just','like','using','used','make','makes','made','work','works','need','needs','want','wants','user','users','session','sessions','task','tasks','tool','tools','skill','skills','plan','plans','file','files','code','current','available','through','between','other','another','each','where','while','because','before','after','under','over','again','still','online','include','includes','result','results','evidence','answer','message','notice','parent','final','delivered','automatically','reasoning','output','transcript','relevant','completion','action','last','full','receive','does','did','not','are','was','were','has','had','for','and','the']);
+/** 提取中文双字片段集合（过滤常见停用词），用于本地技能描述匹配。 */
+function cjkBigrams(s) {
+  const set = new Set();
+  for (const p of String(s || '').match(/[\u4e00-\u9fff]{2,}/g) || []) {
+    for (let i = 0; i + 2 <= p.length; i++) {
+      const bg = p.slice(i, i + 2);
+      if (!MATCH_STOP_BG.has(bg)) set.add(bg);
+    }
+  }
+  return set;
+}
+
+/**
+ * 本地预筛（不调用模型）：用技能名、描述的中文双字重叠和模型生成的关键词
+ * （忽略启发式兜底关键词）匹配用户消息，返回最多 maxSkills 个候选技能名。
+ */
+export function matchSkillsLocally(text, summaries, routes, maxSkills) {
+  const lower = String(text || '').toLowerCase();
+  const textBigrams = cjkBigrams(lower);
+  const textWords = new Set((lower.match(/[a-z][a-z0-9+#._-]{3,}/g) || []).map(w => w.replace(/[._-]+$/g, '')));
+  const scored = [];
+  for (const s of summaries) {
+    let score = 0;
+    if (s.name && lower.includes(String(s.name).toLowerCase())) score += 10;
+    const route = routes.get(s.name);
+    if (route && route.source === 'auto') {
+      for (const kw of route.keywords || []) {
+        const k = String(kw).toLowerCase();
+        if (k.length < 2) continue;
+        if (/^[a-z0-9]+$/i.test(k)) {
+          if (new RegExp('\\b' + k + '\\b').test(lower)) score += 2;
+        } else if (lower.includes(k)) score += 2;
+      }
+    }
+    const desc = String(s.description || '');
+    const descBigrams = cjkBigrams(desc);
+    let shared = 0;
+    for (const b of descBigrams) if (textBigrams.has(b)) shared++;
+    if (shared >= 2) score += shared;
+    const descWords = new Set((desc.toLowerCase().match(/[a-z][a-z0-9+#._-]{3,}/g) || []).map(w => w.replace(/[._-]+$/g, '')));
+    let sharedWords = 0;
+    for (const w of descWords) if (textWords.has(w) && !MATCH_STOP_EN.has(w)) sharedWords++;
+    if (sharedWords >= 2) score += sharedWords * 2;
+    if (score >= 4) scored.push({ name: s.name, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, maxSkills).map(x => x.name);
+}
+
 /**
  * 插件入口：初始化 routes 与关键词同步器，注册 skill_search 工具、
  * 监听 agent/created 遮蔽 skill 工具，并挂载 agent/pre-step 路由注入。
@@ -186,6 +238,7 @@ export function apply(ctx, config = {}) {
   const keywordSyncer = createSkillKeywordSyncer(ctx, cfg, cfg.routesPath);
 
   const lastRouted = new Map(); // agentId -> { text, ts }
+  const routedOnce = new Map(); // agentId -> ts：会话首轮已路由标记
 
   // ── scoped skill tool: shadow core skill tool per agent ────────────────
 /** 为指定 agent 生成 scoped 的 skill 工具，代替 core 工具按名称加载技能正文。 */
@@ -277,10 +330,11 @@ export function apply(ctx, config = {}) {
     }
   });
 
-  // ── per-turn routing injection ─────────────────────────────────────────
+  // ── per-turn reminder + session-first routing ─────────────────────────
   /**
-   * 每轮 agent/pre-step：跳过问候/重复消息 → 拉取实时技能快照 → 同步关键词 routes →
-   * 调用路由模型选择技能 → 注入相关技能名提示消息。
+   * 每轮 agent/pre-step：跳过问候/重复消息 → 每个新用户消息注入一句主动搜索提醒；
+   * 每个会话仅在第一条非问候用户消息调用一次路由模型，之后由模型按需使用
+   * skill_search / skill 工具查询与加载技能。
    */
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next();
@@ -292,57 +346,70 @@ export function apply(ctx, config = {}) {
     const prev = lastRouted.get(agent.id);
     if (prev && prev.text === text) return decision;
     lastRouted.set(agent.id, { text, ts: Date.now() });
+    const extra = [];
     try {
       const signal = payload.signal;
       const cwd = await ctx.workingDirectory.ensure(agent, signal);
       const snapshot = await ctx.skills.snapshot({ cwd, signal, scope: agent });
       const summaries = snapshot.skills.filter(s => !(s.invocation && s.invocation.modelInvocable === false));
-      if (summaries.length === 0) return decision;
-      try { keywordSyncer.sync(summaries); } catch (err) { ctx.logger?.warn?.('dsh-skill-router: keyword sync failed: ' + (err && err.message || err)); }
-      const routes = loadRoutes(cfg.routesPath);
-      let chosen = [];
-      const validNames = new Set(summaries.map(s => s.name));
-      try {
-        const catalog = summaries.map(s => {
-          const route = routes.get(s.name);
-          const kw = route ? route.keywords.slice(0, 12).join(',') : '';
-          return '- ' + s.name + ': ' + oneLine(s.description, cfg.maxCatalogDesc) + (kw ? ' | kw: ' + kw : '');
-        }).join('\n');
-        const system = '你是技能路由器。根据用户消息（以及工作区路径）从技能目录中选出最多 ' + cfg.maxSkills + ' 个最相关的技能名。只输出 JSON 数组，例如 ["skill-name"]；没有明显相关的技能（问候、闲聊、通用问题）就输出 []。只选确实相关的，不要凑数，不要输出任何解释或 markdown 代码块。';
-        const userPrompt = '技能目录：\n' + catalog + '\n\n工作区：' + cwd + '\n用户消息：\n' + text.slice(0, 2000);
-        const out = await streamText(ctx.llm, {
-          provider: cfg.provider,
-          model: cfg.model,
-          system,
-          messages: [{ role: 'user', content: [{ type: 'text', text: userPrompt }] }],
-          maxTokens: 120,
-          temperature: 0,
-        }, cfg.routerTimeoutMs);
-        const parsed = parseSkillNames(out, validNames, cfg.maxSkills);
-        chosen = parsed === null ? keywordFallback(text, summaries, routes, cfg.maxSkills) : parsed;
-      } catch (err) {
-        ctx.logger?.warn?.('dsh-skill-router: llm route failed, fallback to keywords: ' + (err && err.message || err));
-        chosen = keywordFallback(text, summaries, routes, cfg.maxSkills);
+      if (summaries.length > 0) {
+        try { keywordSyncer.sync(summaries); } catch (err) { ctx.logger?.warn?.('dsh-skill-router: keyword sync failed: ' + (err && err.message || err)); }
+        const routes = loadRoutes(cfg.routesPath);
+        let chosen = [];
+        if (!routedOnce.has(agent.id)) {
+          routedOnce.set(agent.id, Date.now());
+          const validNames = new Set(summaries.map(s => s.name));
+          try {
+            const catalog = summaries.map(s => '- ' + s.name + ': ' + oneLine(s.description, cfg.maxCatalogDesc)).join('\n');
+            const system = '你是技能路由器。根据用户消息（以及工作区路径）从技能目录中选出最多 ' + cfg.maxSkills + ' 个最相关的技能名。只输出 JSON 数组，例如 ["skill-name"]；没有明显相关的技能（问候、闲聊、通用问题）就输出 []。只选确实相关的，不要凑数，不要输出任何解释或 markdown 代码块。';
+            const userPrompt = '技能目录：\n' + catalog + '\n\n工作区：' + cwd + '\n用户消息：\n' + text.slice(0, 2000);
+            const out = await streamText(ctx.llm, {
+              provider: cfg.provider,
+              model: cfg.model,
+              system,
+              messages: [{ role: 'user', content: [{ type: 'text', text: userPrompt }] }],
+              maxTokens: 120,
+              temperature: 0,
+            }, cfg.routerTimeoutMs);
+            const parsed = parseSkillNames(out, validNames, cfg.maxSkills);
+            chosen = parsed === null ? keywordFallback(text, summaries, routes, cfg.maxSkills) : parsed;
+          } catch (err) {
+            ctx.logger?.warn?.('dsh-skill-router: llm route failed, fallback to keywords: ' + (err && err.message || err));
+            chosen = keywordFallback(text, summaries, routes, cfg.maxSkills);
+          }
+        }
+        if (chosen.length) {
+          ctx.logger?.info?.('dsh-skill-router: routed [' + chosen.join(', ') + ']');
+          extra.push({
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: '<system-reminder>本轮相关技能：' + chosen.map(n => '`' + n + '`').join('、') + '。按需先用 skill 工具加载对应技能再按其中步骤执行。</system-reminder>' }],
+            source: { kind: 'plugin:dsh-skill-router' },
+          });
+        } else {
+          const local = matchSkillsLocally(text, summaries, routes, cfg.maxSkills);
+          if (local.length) {
+            ctx.logger?.info?.('dsh-skill-router: local candidate [' + local.join(', ') + ']');
+            extra.push({
+              id: randomUUID(),
+              role: 'user',
+              content: [{ type: 'text', text: '<system-reminder>本轮可能相关技能：' + local.map(n => '`' + n + '`').join('、') + '。若与当前问题相关，请先用 skill 工具加载正文再回答；不相关则忽略。</system-reminder>' }],
+              source: { kind: 'plugin:dsh-skill-router' },
+            });
+          }
+        }
       }
-      if (!chosen.length) { ctx.logger?.info?.('dsh-skill-router: no skill matched'); return decision; }
-      const msg = {
-        id: randomUUID(),
-        role: 'user',
-        content: [{ type: 'text', text: '<system-reminder>本轮相关技能：' + chosen.map(n => '`' + n + '`').join('、') + '。按需先用 skill 工具加载对应技能再按其中步骤执行。</system-reminder>' }],
-        source: { kind: 'plugin:dsh-skill-router' },
-      };
-      ctx.logger?.info?.('dsh-skill-router: routed [' + chosen.join(', ') + ']');
-      return { ...decision, messages: [...decision.messages, msg] };
     } catch (err) {
       ctx.logger?.warn?.('dsh-skill-router: pre-step route error: ' + (err && err.message || err));
-      return decision;
     }
+    if (extra.length === 0) return decision;
+    return { ...decision, messages: [...decision.messages, ...extra] };
   });
 
   ctx.effect(() => {
     const timer = setInterval(() => {
       const cutoff = Date.now() - 6 * 60 * 60 * 1000;
-      for (const [id, entry] of lastRouted) if (!entry || entry.ts < cutoff) lastRouted.delete(id);
+      for (const [id, entry] of lastRouted) if (!entry || entry.ts < cutoff) { lastRouted.delete(id); routedOnce.delete(id); }
     }, 60 * 60 * 1000);
     if (typeof timer.unref === 'function') timer.unref();
     return () => clearInterval(timer);

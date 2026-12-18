@@ -1,6 +1,6 @@
 {
   "name": "dsh-skill-router",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "场景化技能路由（按用户消息用 deepseek-flash 从实时技能目录选相关 skill，自动初始化并生成匹配关键词）",
   "type": "module",
