@@ -19,9 +19,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ensureSkillRoutes, createSkillKeywordSyncer } from './lib/auto-routes.mjs';
+import { streamWithFallback, takeFallbackNotice } from './lib/model.mjs';
+import { registerModelRoutes } from './lib/model-http.mjs';
 
 export const name = 'dsh-skill-router';
-export const inject = ['tools', 'skills', 'workingDirectory', 'llm'];
+export const inject = ['tools', 'skills', 'workingDirectory', 'llm', 'webServer'];
 
 const DEFAULT_CONFIG = {
   enabled: true,
@@ -233,6 +235,7 @@ export function matchSkillsLocally(text, summaries, routes, maxSkills) {
 export function apply(ctx, config = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...config };
   if (!cfg.enabled) return;
+  try { registerModelRoutes(ctx, 'dsh-skill-router', cfg); } catch (err) { ctx.logger?.warn?.('dsh-skill-router: model route failed: ' + (err && err.message || err)); }
   ctx.logger?.info?.('dsh-skill-router: loaded (provider=' + cfg.provider + ', model=' + cfg.model + ', maxSkills=' + cfg.maxSkills + ')');
   try { ensureSkillRoutes(cfg.routesPath); } catch (err) { ctx.logger?.warn?.('dsh-skill-router: ensure routes failed: ' + (err && err.message || err)); }
   const keywordSyncer = createSkillKeywordSyncer(ctx, cfg, cfg.routesPath);
@@ -363,14 +366,12 @@ export function apply(ctx, config = {}) {
             const catalog = summaries.map(s => '- ' + s.name + ': ' + oneLine(s.description, cfg.maxCatalogDesc)).join('\n');
             const system = '你是技能路由器。根据用户消息（以及工作区路径）从技能目录中选出最多 ' + cfg.maxSkills + ' 个最相关的技能名。只输出 JSON 数组，例如 ["skill-name"]；没有明显相关的技能（问候、闲聊、通用问题）就输出 []。只选确实相关的，不要凑数，不要输出任何解释或 markdown 代码块。';
             const userPrompt = '技能目录：\n' + catalog + '\n\n工作区：' + cwd + '\n用户消息：\n' + text.slice(0, 2000);
-            const out = await streamText(ctx.llm, {
-              provider: cfg.provider,
-              model: cfg.model,
+            const out = await streamWithFallback(ctx.llm, cfg, 'dsh-skill-router', {
               system,
               messages: [{ role: 'user', content: [{ type: 'text', text: userPrompt }] }],
               maxTokens: 120,
               temperature: 0,
-            }, cfg.routerTimeoutMs);
+            }, cfg.routerTimeoutMs, streamText);
             const parsed = parseSkillNames(out, validNames, cfg.maxSkills);
             chosen = parsed === null ? keywordFallback(text, summaries, routes, cfg.maxSkills) : parsed;
           } catch (err) {
@@ -401,6 +402,10 @@ export function apply(ctx, config = {}) {
       }
     } catch (err) {
       ctx.logger?.warn?.('dsh-skill-router: pre-step route error: ' + (err && err.message || err));
+    }
+    const modelNotice = takeFallbackNotice('dsh-skill-router');
+    if (modelNotice) {
+      extra.push({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: '<system-reminder>' + modelNotice + '</system-reminder>' }], source: { kind: 'plugin:dsh-skill-router-model' } });
     }
     if (extra.length === 0) return decision;
     return { ...decision, messages: [...decision.messages, ...extra] };
